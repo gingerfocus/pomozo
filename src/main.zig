@@ -4,10 +4,13 @@ const std = @import("std");
 const trm = @import("thermit");
 const playback = @import("playback.zig");
 
+const WorkTime: i64 = 25 * 60;
+const RestTime: i64 = 5 * 60;
+
 const State = struct {
     const TimerState = enum {
         Work,
-        Break,
+        Rest,
     };
 
     /// Remaining seconds
@@ -19,13 +22,78 @@ const State = struct {
     mode: TimerState = .Work,
     paused: bool = false,
 
+    cycles: usize = 1,
+
+    tty: trm.Terminal,
+
     pub fn init() !State {
+        var tty = try trm.Terminal.init(std.io.getStdErr());
+
+        try tty.enableRawMode();
+
+        const wr = tty.f.writer();
+        try trm.enterAlternateScreen(wr);
+
         const timer = try std.time.Timer.start();
 
         return State{
-            .remaining = 25 * 60,
+            .remaining = WorkTime,
             .timer = timer,
+            .tty = tty,
         };
+    }
+
+    pub fn next(state: *State) void {
+        switch (state.mode) {
+            .Work => {
+                state.mode = .Break;
+                state.remaining = RestTime;
+            },
+            .Break => {
+                state.cycles += 1;
+                state.mode = .Work;
+                state.remaining = WorkTime;
+            },
+        }
+
+        state.paused = false;
+        state.timer.reset();
+    }
+
+    pub fn render(state: *const State) !void {
+        const wr = state.tty.f.writer();
+
+        const isOvertime = state.remaining < 0;
+        const seconds: u64 = if (isOvertime) @bitCast(-state.remaining) else @bitCast(state.remaining);
+
+        try trm.clear(wr, .All);
+        try trm.moveTo(wr, 0, 0);
+
+        try std.fmt.format(wr, "Pomodoro ({s})\n", .{@tagName(state.mode)});
+
+        // TODO: add color to thermit
+
+        {
+            if (isOvertime) try wr.print("+", .{});
+            if (seconds > 60 * 60) try wr.print("{d}:", .{seconds / 60 * 60});
+            try wr.print("{d:0>2}:{d:0>2}\n", .{ (seconds % (60 * 60)) / 60, seconds % 60 });
+        }
+
+        if (isOvertime) {
+            try std.fmt.format(wr, "[Q]: quit, [Enter]: Next\n", .{});
+        } else {
+            try std.fmt.format(wr, "[Q]: quit, [Shift S]: Skip, [Space]: pause/resume\n", .{});
+        }
+
+        try std.fmt.format(wr, "Session {}", .{state.cycles});
+    }
+
+    pub fn deinit(state: State) void {
+        const wr = state.tty.f.writer();
+
+        trm.leaveAlternateScreen(wr) catch unreachable;
+        state.tty.disableRawMode() catch unreachable;
+        state.tty.deinit();
     }
 };
 
@@ -56,102 +124,59 @@ pub const ServerHandle = struct {
 };
 
 pub fn main() !void {
-    var tty = try trm.Terminal.init(std.io.getStdErr());
-    defer tty.deinit();
-
-    const wr = tty.f.writer();
-
-    try tty.enableRawMode();
-    defer tty.disableRawMode() catch unreachable;
-
-    try trm.enterAlternateScreen(wr);
-    try trm.moveTo(wr, 0, 0);
-    defer trm.leaveAlternateScreen(wr) catch unreachable;
-
     var handle = try ServerHandle.spawn();
     defer handle.deinit();
 
-    var timeleft: i32 = std.time.ms_per_s;
     var state = try State.init();
+    defer state.deinit();
 
-    try render(wr, &state);
+    var polltimeout: i32 = std.time.ms_per_s;
 
     while (true) {
-        // TODO: if a key is held down it is possible for events to be caught in queue
-        const event = try tty.read(timeleft);
+        state.render();
 
-        var shouldrender = false;
+        // TODO: if a key is held down it is possible for events to be caught in queue
+        const event = try state.tty.read(polltimeout);
+
         switch (event) {
-            .Timeout => shouldrender = true,
+            .Timeout => {},
             .Key => |key| switch (trm.keys.bits(key)) {
                 trm.keys.norm('q') => break,
+
+                // testing thing
                 trm.keys.norm('p') => try handle.playsound(),
-                trm.keys.norm('S') => {
-                    // TODO: make function
 
-                    switch (state.mode) {
-                        .Work => {
-                            state.mode = .Break;
-                            state.remaining = 5 * 60;
-                        },
-                        .Break => {
-                            state.mode = .Work;
-                            state.remaining = 25 * 60;
-                        },
-                    }
-
+                // skip if not ellapsed
+                trm.keys.norm('S') => if (state.remaining > 0) {
+                    state.next();
+                },
+                // pause if not ellapsed
+                trm.keys.bits(.{ .character = trm.KeySymbol.Space.toBits() }) => if (state.remaining > 0) {
+                    state.paused = !state.paused;
                     state.timer.reset();
+                },
+                // Move to next if ellapsed
+                trm.keys.bits(.{ .character = trm.KeySymbol.Return.toBits() }) => if (state.remaining <= 0) {
+                    state.next();
+                },
 
-                    shouldrender = true;
-                },
-                trm.keys.bits(.{ .character = trm.KeySymbol.Space.toBits() }) => {
-                    // TODO: pause
-                },
-                else => {
-                    // TODO: random key
-                },
+                else => {},
             },
             .End => {
-                try wr.writeAll("tty closed\n");
+                // try wr.writeAll("tty closed\n");
                 break;
             },
             else => {},
         }
 
-        if (state.timer.read() >= std.time.ns_per_s) {
-            state.timer.reset();
-            state.remaining -= 1;
+        if (!state.paused) {
+            if (state.timer.read() >= std.time.ns_per_s) {
+                state.timer.reset();
+                state.remaining -= 1;
+            }
+
+            polltimeout = std.time.ms_per_s - @as(i32, @intCast(state.timer.read() / std.time.ns_per_ms));
+            if (polltimeout < 0) polltimeout = 0; // @max
         }
-
-        timeleft = std.time.ms_per_s - @as(i32, @intCast(state.timer.read() / std.time.ns_per_ms));
-        if (timeleft < 0) timeleft = 0; // @max
-
-        if (shouldrender) try render(wr, &state);
     }
-}
-
-fn render(wr: std.fs.File.Writer, state: *const State) !void {
-    try trm.clear(wr, .All);
-    try trm.moveTo(wr, 0, 0);
-    try std.fmt.format(wr, "Pomodoro ({any})\n", .{state.mode});
-
-    try formatTime(wr.any(), .{ .seconds = state.remaining });
-
-    try std.fmt.format(wr, "[Q]: quit, [Shift S]: Skip, [Space]: pause/resume\n", .{});
-    try std.fmt.format(wr, "Session 1", .{});
-}
-
-const TimeOptions = struct {
-    seconds: i64,
-};
-
-fn formatTime(wr: std.io.AnyWriter, options: TimeOptions) !void {
-    const seconds = options.seconds;
-    const isOvertime = seconds < 0;
-
-    const sec: u64 = if (isOvertime) @bitCast(-seconds) else @bitCast(seconds);
-
-    if (isOvertime) try wr.print("+", .{});
-    if (sec > 60 * 60) try wr.print("{d}:", .{sec / 60 * 60});
-    try wr.print("{d:0>2}:{d:0>2}\n", .{ (sec % (60 * 60)) / 60, sec % 60 });
 }
